@@ -1,0 +1,822 @@
+{
+  "name": "Auth Doc Reader - Production v2",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "authentication": "oAuth2",
+        "event": "messageReceived",
+        "simple": false,
+        "filters": {
+          "q": "subject:\"AUTHORIZATION TO PROVIDE SERVICES\" has:attachment",
+          "readStatus": "unread"
+        },
+        "options": {
+          "downloadAttachments": true
+        }
+      },
+      "id": "7a9e2884-9229-4d56-af8e-e68c5c4ae64f",
+      "name": "Gmail: New Auth Email",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -3184,
+        848
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "SQZc1kVt4EisKf8c",
+          "name": "Gmail account 3"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst email = $input.first().json;\nconst body = (email.textPlain || email.text || email.snippet || '') + ' ' + (email.subject || '');\n\n// Regex: \"password: xxx\", \"Password=xxx\", \"pwd: xxx\"\nconst match = body.match(/(?:password|pwd|passphrase)\\s*[:=]\\s*([\\S]+)/i);\nconst pdfPassword = match ? match[1].replace(/[.,;]$/, '') : '';\n\n// Extract sender email address\nlet senderEmail = '';\nconst from = email.from;\nif (typeof from === 'string') {\n  const m = from.match(/<([^>]+)>/);\n  senderEmail = m ? m[1] : from;\n} else if (from && from.value && from.value[0]) {\n  senderEmail = from.value[0].address;\n}\n\nreturn [{\n  json: {\n    pdfPassword,\n    senderEmail,\n    subject: email.subject || '',\n    messageId: email.id,\n    threadId: email.threadId,\n    geminiKey: 'YOUR_GEMINI_API_KEY_HERE',\n    spreadsheetId: '11lWpyD67QlPhhVFcPGwfhGfWutG9-bUdSYUmr8areG8'\n  },\n  binary: $input.first().binary\n}];",
+        "notice": ""
+      },
+      "id": "2461b350-b80c-4f2a-8c7b-fbcf07ea875d",
+      "name": "Extract Password + Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2960,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "attachment_0",
+        "options": {
+          "password": "={{ $json.pdfPassword }}"
+        }
+      },
+      "id": "31c564e4-40a7-42b4-be40-10147a538b2d",
+      "name": "Extract PDF Text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        -2736,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const pdfData = $input.first().json;\nconst config = $('Extract Password + Config').first().json;\nconst pdfText = pdfData.text || '';\nconst prompt = \"Extract authorization data from this PDF and return ONLY valid JSON with these exact fields: authorization_number (string), client_name (string title case First Last), client_id (string), caseworker_name (string convert LAST FIRST to First Last), service_description (string), hours_per_month (number), service_start_date (string M/D/YY), service_end_date (string M/D/YY), auth_date (string M/D/YY the document DATE field), confidence (string high/medium/low). PDF TEXT: \" + pdfText;\nconst geminiBody = JSON.stringify({contents: [{parts: [{text: prompt}]}], generationConfig: {response_mime_type: \"application/json\"}});\nreturn [{json: {pdfText, pdfPassword: config.pdfPassword, senderEmail: config.senderEmail, subject: config.subject, messageId: config.messageId, threadId: config.threadId, geminiKey: config.geminiKey, spreadsheetId: config.spreadsheetId, geminiBody}}];",
+        "notice": ""
+      },
+      "id": "49386c1e-4e82-480f-8dc1-de6a03cb5a0b",
+      "name": "Merge PDF + Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2512,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "preBuiltAgentsCalloutHttpRequest": "",
+        "curlImport": "",
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+        "authentication": "none",
+        "provideSslCertificates": false,
+        "sendQuery": false,
+        "sendHeaders": true,
+        "specifyHeaders": "keypair",
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-goog-api-key",
+              "value": "={{ $json.geminiKey }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{  JSON.parse($json.geminiBody)  }}",
+        "options": {},
+        "infoMessage": ""
+      },
+      "id": "a85b893f-ff7d-4966-8bc2-1a22d094e741",
+      "name": "Gemini: Extract Auth Fields",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -2304,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst response = $input.first().json;\nconst text = response.candidates[0].content.parts[0].text;\nlet parsed;\ntry {\n  parsed = JSON.parse(text);\n} catch(e) {\n  const match = text.match(/\\{[\\s\\S]*\\}/);\n  if (!match) throw new Error('Gemini did not return valid JSON: ' + text.substring(0, 200));\n  parsed = JSON.parse(match[0]);\n}\n// Carry forward email context\nconst ctx = $('Merge PDF + Config').first().json;\nreturn [{ json: { ...parsed, senderEmail: ctx.senderEmail, threadId: ctx.threadId, messageId: ctx.messageId, spreadsheetId: ctx.spreadsheetId } }];\n",
+        "notice": ""
+      },
+      "id": "c03bb2ea-3149-4eeb-b16c-857e2df1aea3",
+      "name": "Parse Gemini Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -2080,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst auth = $input.first().json;\n\nconst start = auth.service_start_date || '9/1/26';\nconst end = auth.service_end_date || '12/31/26';\nconst authDate = auth.auth_date || '10/15/26';\nconst hours = auth.hours_per_month || 30;\n\nconst authComment = `${authDate}\\nAUTHORIZATION No. ${auth.authorization_number} - ${auth.service_description} - ${start} to ${end}`;\nconst authSlot = `${start} - ${end}`;\nconst hoursEntry = `${hours} hours a month (${start} - ${end})`;\n\nreturn [{\n  json: {\n    ...auth,\n    authComment,\n    authSlot,\n    hoursEntry,\n    expirationDate: end\n  }\n}];\n",
+        "notice": ""
+      },
+      "id": "8f5a4e12-7387-4eb4-984e-b56b71531b18",
+      "name": "Format Auth Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1856,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "preBuiltAgentsCalloutGoogleSheets": "",
+        "authentication": "oAuth2",
+        "resource": "sheet",
+        "operation": "read",
+        "documentId": {
+          "__rl": true,
+          "value": "11lWpyD67QlPhhVFcPGwfhGfWutG9-bUdSYUmr8areG8",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "filtersUI": {},
+        "combineFilters": "AND",
+        "options": {}
+      },
+      "id": "ca26b0dd-bc80-4fbd-9b33-010cdfac4647",
+      "name": "Get All Students",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        -1632,
+        848
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "T2e2bBVJSIVDoaWk",
+          "name": "Google Sheets account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "\nconst authData = $('Format Auth Data').first().json;\nconst rows = $input.all();\n\nlet matchedRow = null;\nlet rowNumber = -1;\n\n// Exact UCI match\nfor (let i = 0; i < rows.length; i++) {\n  const row = rows[i].json;\n  const uci = String(row['UCI'] || '').replace('.0', '').trim();\n  if (uci === String(authData.client_id).trim()) {\n    matchedRow = row;\n    rowNumber = i + 2;\n    break;\n  }\n}\n\n// Fuzzy name fallback\nif (!matchedRow) {\n  const target = (authData.client_name || '').toLowerCase();\n  const parts = target.split(' ');\n  for (let i = 0; i < rows.length; i++) {\n    const row = rows[i].json;\n    const name = (row['Student'] || '').toLowerCase();\n    if (parts.every(p => name.includes(p))) {\n      matchedRow = row;\n      rowNumber = i + 2;\n      break;\n    }\n  }\n}\n\nconst existing = matchedRow || {};\n\nreturn [{\n  json: {\n    ...authData,\n    matched: matchedRow !== null,\n    matchType: matchedRow ? (String((matchedRow['UCI'] || '')).replace('.0','').trim() === String(authData.client_id).trim() ? 'exact_id' : 'fuzzy_name') : 'none',\n    rowNumber,\n    existingComments: existing['Authorization Comments'] || '',\n    existingHours: existing['Hours Per Month'] || '',\n    existing1stAuth: existing['Contract Service Date 1st Auth'] || '',\n    existing2ndAuth: existing['2nd Authorization'] || '',\n    existing3rdAuth: existing['3rd Authorization'] || '',\n    existing4thAuth: existing['4th Authorization'] || ''\n  }\n}];\n",
+        "notice": ""
+      },
+      "id": "07ed62f6-6584-415f-8790-031776578aba",
+      "name": "Match Student",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1424,
+        848
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "const d = $input.first().json;\n\nconst pad = (n) => String(n).padStart(1, '0');\nconst now = new Date();\nconst today = (now.getMonth() + 1) + '/' + now.getDate() + '/' + String(now.getFullYear()).slice(-2);\n\nconst stripZeros = (s) => (s || '').split('/').map(p => String(parseInt(p, 10) || p)).join('/');\n\nconst startDate = stripZeros(d.service_start_date);\nconst endDate = stripZeros(d.service_end_date);\nconst hours = d.hours_per_month;\nconst authNum = d.authorization_number;\n\nconst authComment = today + ': Auth/POS received - ' + hours + ' hours\\n' + startDate + ' - ' + endDate + '\\nAUTHORIZATION No. ' + authNum;\n\nconst hoursEntry = hours + ' hours a month (' + startDate + ' - ' + endDate + ')';\n\nconst authSlot = startDate + ' - ' + endDate;\n\nlet slot1 = d.existing1stAuth || '';\nlet slot2 = d.existing2ndAuth || '';\nlet slot3 = d.existing3rdAuth || '';\nlet slot4 = d.existing4thAuth || '';\n\nif (!slot1) { slot1 = authSlot; }\nelse if (!slot2) { slot2 = authSlot; }\nelse if (!slot3) { slot3 = authSlot; }\nelse if (!slot4) { slot4 = authSlot; }\n\nconst newComments = d.existingComments\n  ? d.existingComments + '\\n' + authComment\n  : authComment;\n\nconst newHours = d.existingHours\n  ? d.existingHours + '\\n' + hoursEntry\n  : hoursEntry;\n\nconst authStatus = 'Received';\nconst expirationDate = endDate;\n\nreturn [{\n  json: {\n    ...d,\n    slot1, slot2, slot3, slot4,\n    newComments, newHours,\n    authStatus, expirationDate,\n    authComment, hoursEntry, authSlot\n  }\n}];",
+        "notice": ""
+      },
+      "id": "5cbcf128-5186-4346-ac61-de567930a7b4",
+      "name": "Prepare Update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -976,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "preBuiltAgentsCalloutGoogleSheets": "",
+        "authentication": "oAuth2",
+        "resource": "sheet",
+        "operation": "update",
+        "documentId": {
+          "__rl": true,
+          "value": "11lWpyD67QlPhhVFcPGwfhGfWutG9-bUdSYUmr8areG8",
+          "mode": "id"
+        },
+        "sheetName": {
+          "mode": "name",
+          "value": "Sheet1"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "UCI": "={{ $json.client_id }}",
+            "Authorization Comments": "={{ $json.newComments }}",
+            "Contract Service Date 1st Auth": "={{ $json.slot1 }}",
+            "2nd Authorization": "={{ $json.slot2 }}",
+            "3rd Authorization": "={{ $json.slot3 }}",
+            "4th Authorization": "={{ $json.slot4 }}",
+            "Current Auth Expiration Date Format: MM/DD/YY": "={{ $json.expirationDate }}",
+            "Hours Per Month": "={{ $json.newHours }}",
+            "Authorization Status": "Received",
+            "SC\n(First Name Last Name)": "={{ $json.caseworker_name }}",
+            "row_number": 0
+          },
+          "matchingColumns": [
+            "UCI"
+          ],
+          "schema": [
+            {
+              "id": "UCI",
+              "displayName": "UCI",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Student",
+              "displayName": "Student",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Guardian Name",
+              "displayName": "Guardian Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "CL Director",
+              "displayName": "CL Director",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Spanish",
+              "displayName": "Spanish",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Category",
+              "displayName": "Category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Assessment",
+              "displayName": "Assessment",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Authorization Comments",
+              "displayName": "Authorization Comments",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Contract Service Date 1st Auth",
+              "displayName": "Contract Service Date 1st Auth",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "2nd Authorization",
+              "displayName": "2nd Authorization",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "3rd Authorization",
+              "displayName": "3rd Authorization",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "4th Authorization",
+              "displayName": "4th Authorization",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Current Auth Expiration Date Format: MM/DD/YY",
+              "displayName": "Current Auth Expiration Date Format: MM/DD/YY",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Requested Authorization (Pending)",
+              "displayName": "Requested Authorization (Pending)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Hours Per Month",
+              "displayName": "Hours Per Month",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Upcoming Renewal Status",
+              "displayName": "Upcoming Renewal Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Summer",
+              "displayName": "Summer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Authorization Status",
+              "displayName": "Authorization Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "SC\n(First Name Last Name)",
+              "displayName": "SC\n(First Name Last Name)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Student status",
+              "displayName": "Student status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Pending Confirmation",
+              "displayName": "Pending Confirmation",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Hard to Contact",
+              "displayName": "Hard to Contact",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Requested Schedule",
+              "displayName": "Requested Schedule",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Areas of Support",
+              "displayName": "Areas of Support",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Parent Requested Mode of Services",
+              "displayName": "Parent Requested Mode of Services",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Virtual Tutor List",
+              "displayName": "Virtual Tutor List",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Current Virtual Tutor",
+              "displayName": "Current Virtual Tutor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "In Home Tutor List",
+              "displayName": "In Home Tutor List",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Current In Home Tutor",
+              "displayName": "Current In Home Tutor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Additional Notes",
+              "displayName": "Additional Notes",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Parent Feedback",
+              "displayName": "Parent Feedback",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Parent Feedback (orginal AG)",
+              "displayName": "Parent Feedback (orginal AG)",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Start Date Track",
+              "displayName": "Start Date Track",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Validation: CONCAT Service Dates",
+              "displayName": "Validation: CONCAT Service Dates",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Validation: Contract Service Date",
+              "displayName": "Validation: Contract Service Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Validation: Current Auth Expiration Date",
+              "displayName": "Validation: Current Auth Expiration Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Validation:\nService Date = Expiration Date",
+              "displayName": "Validation:\nService Date = Expiration Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "Standardized SC Names",
+              "displayName": "Standardized SC Names",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true,
+              "removed": false
+            },
+            {
+              "id": "row_number",
+              "displayName": "row_number",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true,
+              "readOnly": true,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "fe760ecf-9bea-4c24-8dbd-0f944f7c0ce3",
+      "name": "Update Student Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        -752,
+        720
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "T2e2bBVJSIVDoaWk",
+          "name": "Google Sheets account 2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "preBuiltAgentsCalloutGmail": "",
+        "authentication": "oAuth2",
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $('Prepare Update').item.json.senderEmail }}",
+        "subject": "=Hi, {{  $('Prepare Update').item.json.client_name }} - Your authorization document has been successfully processed.",
+        "emailType": "text",
+        "message": "=Hi {{ $('Prepare Update').item.json.client_name }},\n\nYour authorization document has been successfully processed.\n\nStudent: {{ $('Prepare Update').item.json.client_name }}\nClient ID: {{ $('Prepare Update').item.json.client_id }}\nAuthorization Number: {{ $('Prepare Update').item.json.authorization_number }}\nService: {{ $('Prepare Update').item.json.service_description }}\nHours/Month: {{ $('Prepare Update').item.json.hours_per_month }}\nService Period: {{ $('Prepare Update').item.json.service_start_date }} - {{ $('Prepare Update').item.json.service_end_date }}\nCaseworker: {{ $('Prepare Update').item.json.caseworker_name }}\n\nThe masterfile has been updated and the Authorization Status is now \"Received\".\n\nExtraction confidence: {{ $('Prepare Update').item.json.confidence }}\n\nPlease do not reply as this is an automated response indicating that your document has been received.\n\nAll the best!\nAlexander Dalhog Jr\n\n---\nDisclaimer: This email and any attached content are confidential and intended solely for the addressee. If you have received this in error, please notify the sender and delete the message.",
+        "options": {}
+      },
+      "id": "45d4fbf8-69d1-4f58-962b-fec29fb9ff4a",
+      "name": "Send Success Email",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        -544,
+        720
+      ],
+      "webhookId": "ed6eadc3-e44a-474b-8806-f0043e77babd",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "SQZc1kVt4EisKf8c",
+          "name": "Gmail account 3"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Gmail: New Auth Email": {
+      "main": [
+        [
+          {
+            "node": "Extract Password + Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Password + Config": {
+      "main": [
+        [
+          {
+            "node": "Extract PDF Text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract PDF Text": {
+      "main": [
+        [
+          {
+            "node": "Merge PDF + Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge PDF + Config": {
+      "main": [
+        [
+          {
+            "node": "Gemini: Extract Auth Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini: Extract Auth Fields": {
+      "main": [
+        [
+          {
+            "node": "Parse Gemini Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Gemini Response": {
+      "main": [
+        [
+          {
+            "node": "Format Auth Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Auth Data": {
+      "main": [
+        [
+          {
+            "node": "Get All Students",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get All Students": {
+      "main": [
+        [
+          {
+            "node": "Match Student",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Match Student": {
+      "main": [
+        [
+          {
+            "node": "Prepare Update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Update": {
+      "main": [
+        [
+          {
+            "node": "Update Student Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Update Student Row": {
+      "main": [
+        [
+          {
+            "node": "Send Success Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "versionId": "5337b033-cb1d-4b50-923e-1fcf14715129",
+  "triggerCount": 0,
+  "tags": []
+}
